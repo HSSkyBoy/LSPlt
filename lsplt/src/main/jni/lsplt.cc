@@ -2,12 +2,21 @@
 
 #include <sys/mman.h>
 #include <sys/sysmacros.h>
+#include <unistd.h>
 
 #include <array>
+#include <atomic>
+#include <cctype>
 #include <cinttypes>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <limits>
 #include <list>
 #include <map>
+#include <memory>
 #include <mutex>
+#include <utility>
 #include <vector>
 
 #include "elf_util.hpp"
@@ -16,14 +25,39 @@
 
 namespace {
 
-inline auto PageStart(uintptr_t addr) {
-    const uintptr_t page_size = getpagesize();
-    return reinterpret_cast<char *>(addr / page_size * page_size);
+inline uintptr_t PageSize() noexcept {
+    static std::atomic<uintptr_t> cached{0};
+    uintptr_t ps = cached.load(std::memory_order_relaxed);
+    if (ps != 0) return ps;
+    const long raw = sysconf(_SC_PAGESIZE);
+    ps = (raw > 0 && (static_cast<uintptr_t>(raw) & (static_cast<uintptr_t>(raw) - 1)) == 0)
+             ? static_cast<uintptr_t>(raw)
+             : 4096u;
+    cached.store(ps, std::memory_order_relaxed);
+    return ps;
 }
 
-inline auto PageEnd(uintptr_t addr) {
-    const uintptr_t page_size = getpagesize();
-    return reinterpret_cast<char *>(reinterpret_cast<uintptr_t>(PageStart(addr)) + page_size);
+inline char *PageStart(uintptr_t addr) noexcept {
+    return reinterpret_cast<char *>(addr & ~(PageSize() - 1));
+}
+
+inline char *PageEnd(uintptr_t addr) noexcept {
+    const uintptr_t ps = PageSize();
+    return reinterpret_cast<char *>((addr & ~(ps - 1)) + ps);
+}
+
+inline void FlushCache(uintptr_t addr, size_t len) noexcept {
+    if (len == 0) return;
+    __builtin___clear_cache(PageStart(addr), PageEnd(addr + len - 1));
+}
+
+inline void WipeString(std::string &s) noexcept {
+    if (s.empty()) return;
+    volatile char *p = s.data();
+    for (size_t i = 0; i < s.size(); ++i) {
+        p[i] = '\0';
+    }
+    s.clear();
 }
 
 /*
@@ -105,14 +139,14 @@ struct HookRequest {
  * |       ^                                                            |
  * |       |---- (See full explanation of its roles below) -----------+ |
  * |                                                                    |
- * |  hooks: std::map<uintptr_t, uintptr_t>                             |
+ * |  hooks: std::map<uintptr_t, HookSlot>                              |
  * |        (A record of every active hook in this library)             |
  * |        +-----------------------------+---------------------------+ |
- * |        | Key (Address of PLT entry)  | Value (Original Func Ptr) | |
+ * |        | Key (Address of PLT entry)  | Value {orig, replacement} | |
  * |        +-----------------------------+---------------------------+ |
- * |        | 0x7fABC100 (plt for "read") | 0x7fDEF100 (real_read)    | |
+ * |        | 0x7fABC100 (plt for "read") | {real_read, my_read}      | |
  * |        +-----------------------------+---------------------------+ |
- * |        | 0x7fABC240 (plt for "write")| 0x7fDEF200 (real_write)   | |
+ * |        | 0x7fABC240 (plt for "write")| {real_write, my_write}    | |
  * |        +-----------------------------+---------------------------+ |
  * |                                                                    |
  * +--------------------------------------------------------------------+
@@ -150,11 +184,17 @@ struct HookRequest {
  *
  */
 
+struct HookSlot {
+    uintptr_t original = 0;
+    uintptr_t replacement = 0;
+};
+
 struct HookInfo : public lsplt::MapInfo {
-    std::map<uintptr_t, uintptr_t> hooks;
-    uintptr_t backup;
+    std::map<uintptr_t, HookSlot> hooks;
+    uintptr_t backup = 0;
     std::unique_ptr<Elf> elf;
-    bool self;
+    bool self = false;
+    bool foreign_modified = false;
     [[nodiscard]] bool Match(const HookRequest &info) const {
         return info.dev == dev && info.inode == inode && offset >= info.offset_range.first &&
                offset < info.offset_range.second;
@@ -198,7 +238,7 @@ public:
             if (anon && map.is_private && (map.perms & PROT_READ) && (map.perms & PROT_WRITE) &&
                 cont_end != 0 && map.start == cont_end) {
                 const bool self = cont_inode == kSelfInode && cont_dev == kSelfDev;
-                HookInfo hi{{}, {}, 0, nullptr, self};
+                HookInfo hi{{}, {}, 0, nullptr, self, false};
                 hi.start = map.start;
                 hi.end = map.end;
                 hi.perms = map.perms;
@@ -228,7 +268,7 @@ public:
             } else {
                 cont_end = 0;
             }
-            info.emplace(start, HookInfo{{std::move(map)}, {}, 0, nullptr, self});
+            info.emplace(start, HookInfo{{std::move(map)}, {}, 0, nullptr, self, false});
         }
         return info;
     }
@@ -257,14 +297,14 @@ public:
 
     void Merge(HookInfos &old) {
         // merge with old map info
-        if (old.size() == 0) return;
+        if (old.empty()) return;
         for (auto &info : old) {
             if (info.second.backup) {
                 erase(info.second.backup);
             }
             if (auto iter = find(info.first); iter != end()) {
                 iter->second = std::move(info.second);
-            } else if (info.second.backup) {
+            } else if (info.second.backup || !info.second.hooks.empty()) {
                 emplace(info.first, std::move(info.second));
             }
         }
@@ -345,11 +385,87 @@ public:
         LOGV("hooking %p", reinterpret_cast<void *>(addr));
         auto iter = lower_bound(addr);
         if (iter == end()) return false;
-        // iter.first < addr
+        // iter.first <= addr (map sorted with std::greater<>)
         auto &info = iter->second;
-        if (info.end <= addr) return false;
+        if (addr < info.start || info.end <= addr || info.end - addr < sizeof(uintptr_t)) {
+            return false;
+        }
+        if ((addr & (alignof(uintptr_t) - 1)) != 0) {
+            LOGW("unaligned PLT/GOT slot %p", reinterpret_cast<void *>(addr));
+            return false;
+        }
+        // Never create RWX pages or touch unreadable mappings.
+        if (!(info.perms & PROT_READ) || (info.perms & PROT_EXEC)) {
+            LOGW("refusing to patch mapping %p with perms=%u",
+                 reinterpret_cast<void *>(info.start), info.perms);
+            return false;
+        }
         const auto len = info.end - info.start;
-        if (!info.backup && !info.self) {
+        auto *the_addr = reinterpret_cast<uintptr_t *>(addr);
+        auto hook_iter = info.hooks.find(addr);
+
+        if (hook_iter != info.hooks.end() && hook_iter->second.original == callback) {
+            if (info.self && !(info.perms & PROT_WRITE)) {
+                const int new_prot = (info.perms & ~PROT_EXEC) | PROT_READ | PROT_WRITE;
+                if (sys_mprotect(reinterpret_cast<void *>(info.start), len, new_prot) != 0) {
+                    PLOGE("mprotect self %p", reinterpret_cast<void *>(info.start));
+                    return false;
+                }
+                info.perms = static_cast<uint8_t>(new_prot);
+            }
+            uintptr_t expected = hook_iter->second.replacement;
+            if (__atomic_compare_exchange_n(the_addr, &expected, callback, false, __ATOMIC_ACQ_REL,
+                                            __ATOMIC_ACQUIRE)) {
+                if (backup != nullptr) *backup = expected;
+                FlushCache(addr, sizeof(uintptr_t));
+            } else if (expected == callback) {
+                // Slot already holds the original target; drop tracking without clobbering.
+                if (backup != nullptr) *backup = expected;
+            } else {
+                // A third-party hook overwrote this slot after us; preserve it and never
+                // mremap our pristine backup over this mapping.
+                LOGW("PLT/GOT slot %p modified externally (expected=%p, observed=%p); preserving "
+                     "foreign hook",
+                     reinterpret_cast<void *>(addr),
+                     reinterpret_cast<void *>(hook_iter->second.replacement),
+                     reinterpret_cast<void *>(expected));
+                if (backup != nullptr) *backup = expected;
+                info.foreign_modified = true;
+            }
+            info.hooks.erase(hook_iter);
+            if (info.hooks.empty() && !info.self && info.backup != 0) {
+                if (info.foreign_modified) {
+                    LOGV("dropping backup %p for foreign-modified region %p",
+                         reinterpret_cast<void *>(info.backup),
+                         reinterpret_cast<void *>(info.start));
+                    if (sys_munmap(reinterpret_cast<void *>(info.backup), len) != 0) {
+                        return false;
+                    }
+                    info.backup = 0;
+                } else {
+                    LOGV("restore %p from %p", reinterpret_cast<void *>(info.start),
+                         reinterpret_cast<void *>(info.backup));
+                    // Note that we have to always use sys_mremap here, see
+                    // https://cs.android.com/android/_/android/platform/bionic/+/4200e260d266fd0c176e71fbd720d0bab04b02db
+                    if (auto *new_addr = sys_mremap(reinterpret_cast<void *>(info.backup), len, len,
+                                                    MREMAP_FIXED | MREMAP_MAYMOVE,
+                                                    reinterpret_cast<void *>(info.start));
+                        new_addr == MAP_FAILED ||
+                        reinterpret_cast<uintptr_t>(new_addr) != info.start) {
+                        return false;
+                    }
+                    info.backup = 0;
+                }
+            }
+            return true;
+        }
+
+        if (hook_iter == info.hooks.end() &&
+            __atomic_load_n(the_addr, __ATOMIC_ACQUIRE) == callback) {
+            return true;
+        }
+
+        if (!info.backup && !info.self && !info.foreign_modified) {
             // Reserve a slot for the pristine image; PROT_NONE until mremap fills it in.
             auto *backup_addr = sys_mmap(nullptr, len, PROT_NONE, MAP_PRIVATE | MAP_ANON, -1, 0);
             LOGD("backup %p to %p", reinterpret_cast<void *>(addr), backup_addr);
@@ -362,8 +478,9 @@ public:
             // only __aeabi_memcpy/__aeabi_memmove/__aeabi_memset (bionic keeps its own hidden),
             // each of which is a bare `b <sym>@plt` through exactly that GOT. So while the region
             // is a hole, an innocuous memcpy or log call anywhere in the process is fatal.
-            auto *copy_addr = sys_mmap(nullptr, len, PROT_READ | PROT_WRITE | info.perms,
-                                       MAP_PRIVATE | MAP_ANON, -1, 0);
+            const int copy_prot = (info.perms & ~PROT_EXEC) | PROT_READ | PROT_WRITE;
+            auto *copy_addr =
+                sys_mmap(nullptr, len, copy_prot, MAP_PRIVATE | MAP_ANON, -1, 0);
             if (copy_addr == MAP_FAILED) {
                 sys_munmap(backup_addr, len);
                 return false;
@@ -395,34 +512,26 @@ public:
         if (info.self) {
             // self hooking, no need backup since we are always dirty
             if (!(info.perms & PROT_WRITE)) {
-                info.perms |= PROT_WRITE;
-                mprotect(reinterpret_cast<void *>(info.start), len, info.perms);
+                const int new_prot = (info.perms & ~PROT_EXEC) | PROT_READ | PROT_WRITE;
+                if (sys_mprotect(reinterpret_cast<void *>(info.start), len, new_prot) != 0) {
+                    PLOGE("mprotect self %p", reinterpret_cast<void *>(info.start));
+                    return false;
+                }
+                info.perms = static_cast<uint8_t>(new_prot);
             }
         }
-        auto *the_addr = reinterpret_cast<uintptr_t *>(addr);
-        auto the_backup = *the_addr;
-        if (*the_addr != callback) {
-            *the_addr = callback;
-            if (backup) *backup = the_backup;
-            __builtin___clear_cache(PageStart(addr), PageEnd(addr));
+        const uintptr_t prev = __atomic_exchange_n(the_addr, callback, __ATOMIC_ACQ_REL);
+        if (prev != callback) {
+            if (backup != nullptr) *backup = prev;
+            FlushCache(addr, sizeof(uintptr_t));
         }
-        if (auto hook_iter = info.hooks.find(addr); hook_iter != info.hooks.end()) {
-            if (hook_iter->second == callback) info.hooks.erase(hook_iter);
+        if (hook_iter != info.hooks.end()) {
+            if (prev != hook_iter->second.replacement && prev != callback) {
+                info.foreign_modified = true;
+            }
+            hook_iter->second.replacement = callback;
         } else {
-            info.hooks.emplace(addr, the_backup);
-        }
-        if (info.hooks.empty() && !info.self) {
-            LOGV("restore %p from %p", reinterpret_cast<void *>(info.start),
-                 reinterpret_cast<void *>(info.backup));
-            // Note that we have to always use sys_mremap here, see
-            // https://cs.android.com/android/_/android/platform/bionic/+/4200e260d266fd0c176e71fbd720d0bab04b02db
-            if (auto *new_addr =
-                    sys_mremap(reinterpret_cast<void *>(info.backup), len, len,
-                               MREMAP_FIXED | MREMAP_MAYMOVE, reinterpret_cast<void *>(info.start));
-                new_addr == MAP_FAILED || reinterpret_cast<uintptr_t>(new_addr) != info.start) {
-                return false;
-            }
-            info.backup = 0;
+            info.hooks.emplace(addr, HookSlot{prev, callback});
         }
         return true;
     }
@@ -431,62 +540,54 @@ public:
      * ------------------------------------------------------------------
      *                    Direct Hook Restoration Logic
      * ------------------------------------------------------------------
-     * This block handles the restoration of a previously applied hook.
-     * It operates under the efficient assumption that a corresponding
-     * hook is already active within this `HookInfo`'s cache.
-     *
-     * The strategy is as follows:
-     *
-     * 1. IDENTIFY THE HOOK FROM CACHE: We iterate through the `info.hooks` map.
-     *    This map's `key` is the memory address of the hooked PLT entry,
-     *    and its `value` is the original function pointer we saved.
-     *
-     * 2. IDENTIFICATION CRITERION: A hook is identified as the correct one
-     *    to restore if the original function address (the value) matches the
-     *    `callback` pointer from the user's restore request (`reg.callback`).
-     *
-     * 3. RESTORE VIA DoHook: Once the match is found, we call the low-level
-     *    `DoHook` function, passing the following parameters:
-     *      - 1st arg: `hooked_addr` (the destination PLT entry address)
-     *      - 2nd arg: `original_addr` (the source value from our cache)
-     *    This writes the original function pointer back, undoing the hook.
+     * Restores previously applied hooks by scanning every matching VMA
+     * and collecting all tracked slots whose saved `original` pointer
+     * equals `reg.callback` before mutating `info.hooks`.
      */
     bool RestoreFunction(std::vector<HookRequest> &register_info) {
         LOGV("restoring %zu functions", register_info.size());
-        bool res = true;
+        bool all_restored = true;
         for (auto iter = register_info.begin(); iter != register_info.end();) {
             const auto &reg = *iter;
-            bool restored = false;
+            const auto target_original = reinterpret_cast<uintptr_t>(reg.callback);
+            bool any_matched = false;
+            bool entry_ok = true;
+
             for (auto info_iter = rbegin(); info_iter != rend(); ++info_iter) {
                 auto &info = info_iter->second;
-                if (info.hooks.size() == 0 || info.dev != reg.dev || info.inode != reg.inode) {
+                if (info.hooks.empty() || !info.Match(reg)) {
                     continue;
                 }
-                for (const auto &[hooked_addr, original_addr] : info.hooks) {
-                    // The `hooked_addr` is the Key: the address of the PLT entry.
-                    // The `original_addr` is the Value: the original function ptr we backed up.
-                    if (original_addr == reinterpret_cast<uintptr_t>(reg.callback)) {
-                        LOGV("found matching hook for symbol [%s] at address %p.",
-                             reg.symbol.c_str(), reinterpret_cast<void *>(hooked_addr));
-                        restored = PatchPLTEntry(hooked_addr, original_addr, nullptr);
-                        res = restored && res;
-                        break;
+                std::vector<std::pair<uintptr_t, uintptr_t>> matched_slots;
+                for (const auto &[hooked_addr, slot] : info.hooks) {
+                    if (slot.original == target_original) {
+                        matched_slots.emplace_back(hooked_addr, slot.original);
                     }
+                }
+                for (const auto &[hooked_addr, original_addr] : matched_slots) {
+                    any_matched = true;
+                    LOGV("found matching hook for symbol [%s] at address %p.",
+                         reg.symbol.c_str(), reinterpret_cast<void *>(hooked_addr));
+                    const bool ok = PatchPLTEntry(hooked_addr, original_addr, nullptr);
+                    entry_ok = entry_ok && ok;
                 }
             }
 
-            if (!restored) {
-                LOGW("no matched hook found to restore function [%s]", reg.symbol.c_str());
+            if (!any_matched || !entry_ok) {
+                if (!any_matched) {
+                    LOGW("no matched hook found to restore function [%s]", reg.symbol.c_str());
+                }
+                all_restored = false;
                 ++iter;
             } else {
                 iter = register_info.erase(iter);
             }
         }
-        if (!res) {
+        if (!all_restored) {
             LOGV("fallback to address searching for %zu functions not restored",
                  register_info.size());
         }
-        return res;
+        return all_restored;
     }
 
     bool ProcessRequest(std::vector<HookRequest> &register_info) {
@@ -525,25 +626,47 @@ public:
     bool CleanupAllHooks() {
         bool res = true;
         for (auto &[_, info] : *this) {
-            if (!info.backup) continue;
-            for (auto &[addr, backup] : info.hooks) {
-                // store new address to backup since we don't need backup
-                backup = *reinterpret_cast<uintptr_t *>(addr);
+            if (!info.backup || info.end <= info.start) continue;
+            const auto len = info.end - info.start;
+            if (info.foreign_modified) {
+                if (sys_munmap(reinterpret_cast<void *>(info.backup), len) != 0) {
+                    res = false;
+                } else {
+                    info.backup = 0;
+                }
+                info.hooks.clear();
+                continue;
             }
-            auto len = info.end - info.start;
+            std::vector<std::pair<uintptr_t, uintptr_t>> active_slots;
+            active_slots.reserve(info.hooks.size());
+            for (const auto &[addr, slot] : info.hooks) {
+                (void)slot;
+                const auto current =
+                    __atomic_load_n(reinterpret_cast<uintptr_t *>(addr), __ATOMIC_ACQUIRE);
+                active_slots.emplace_back(addr, current);
+            }
             if (auto *new_addr =
-                    mremap(reinterpret_cast<void *>(info.backup), len, len,
-                           MREMAP_FIXED | MREMAP_MAYMOVE, reinterpret_cast<void *>(info.start));
+                    sys_mremap(reinterpret_cast<void *>(info.backup), len, len,
+                               MREMAP_FIXED | MREMAP_MAYMOVE, reinterpret_cast<void *>(info.start));
                 new_addr == MAP_FAILED || reinterpret_cast<uintptr_t>(new_addr) != info.start) {
                 res = false;
                 info.hooks.clear();
                 continue;
             }
-            if (!mprotect(PageStart(info.start), len, PROT_WRITE)) {
-                for (auto &[addr, backup] : info.hooks) {
-                    *reinterpret_cast<uintptr_t *>(addr) = backup;
+            if (!active_slots.empty() && (info.perms & PROT_READ) && !(info.perms & PROT_EXEC)) {
+                const int rw_prot = (info.perms & ~PROT_EXEC) | PROT_READ | PROT_WRITE;
+                if (sys_mprotect(PageStart(info.start), len, rw_prot) == 0) {
+                    for (const auto &[addr, current] : active_slots) {
+                        __atomic_store_n(reinterpret_cast<uintptr_t *>(addr), current,
+                                         __ATOMIC_RELEASE);
+                        FlushCache(addr, sizeof(uintptr_t));
+                    }
+                    if (rw_prot != info.perms) {
+                        sys_mprotect(PageStart(info.start), len, info.perms);
+                    }
+                } else {
+                    res = false;
                 }
-                mprotect(PageStart(info.start), len, info.perms);
             }
             info.hooks.clear();
             info.backup = 0;
@@ -654,5 +777,25 @@ namespace lsplt::inline v2 {
 [[gnu::destructor]] [[maybe_unused]] bool InvalidateBackup() {
     const std::unique_lock lock(g_hook_state_mutex);
     return g_global_hook_state.CleanupAllHooks();
+}
+
+[[maybe_unused]] bool ResetState() {
+    const std::unique_lock lock(g_hook_state_mutex);
+    for (const auto &[_, info] : g_global_hook_state) {
+        if (!info.hooks.empty() || info.backup != 0) {
+            return false;
+        }
+    }
+    for (auto &[_, info] : g_global_hook_state) {
+        WipeString(info.path);
+    }
+    g_global_hook_state.clear();
+    for (auto &req : g_pending_hooks) {
+        WipeString(req.symbol);
+    }
+    g_pending_hooks.clear();
+    g_pending_hooks.shrink_to_fit();
+    std::vector<HookRequest>{}.swap(g_pending_hooks);
+    return true;
 }
 }  // namespace lsplt::inline v2

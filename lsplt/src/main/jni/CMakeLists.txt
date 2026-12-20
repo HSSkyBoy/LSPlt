@@ -18,6 +18,7 @@ add_definitions(-std=c++20)
 set(SOURCES lsplt.cc elf_util.cc)
 
 option(LSPLT_BUILD_SHARED "If ON, lsplt will also build shared library" ON)
+option(LSPLT_NO_LOG "If ON, disable all Android log calls and tag strings in LSPlt" OFF)
 
 if (LSPLT_BUILD_SHARED)
     message(STATUS "Building lsplt as a shared library")
@@ -32,7 +33,11 @@ if (LSPLT_BUILD_SHARED)
             ${DEBUG_SYMBOLS_PATH}/${ANDROID_ABI}/${PROJECT_NAME}
             COMMAND ${CMAKE_STRIP} --strip-all $<TARGET_FILE:${PROJECT_NAME}>)
 
-    target_link_libraries(${PROJECT_NAME} PUBLIC log)
+    if (LSPLT_NO_LOG)
+        target_compile_definitions(${PROJECT_NAME} PRIVATE LSPLT_NO_LOG)
+    else()
+        target_link_libraries(${PROJECT_NAME} PUBLIC log)
+    endif()
 endif()
 
 add_library(${PROJECT_NAME}_static STATIC ${SOURCES})
@@ -43,4 +48,8 @@ if (NOT DEFINED DEBUG_SYMBOLS_PATH)
     set(DEBUG_SYMBOLS_PATH ${CMAKE_BINARY_DIR}/symbols)
 endif()
 
-target_link_libraries(${PROJECT_NAME}_static PUBLIC log)
+if (LSPLT_NO_LOG)
+    target_compile_definitions(${PROJECT_NAME}_static PRIVATE LSPLT_NO_LOG)
+else()
+    target_link_libraries(${PROJECT_NAME}_static PUBLIC log)
+endif()

@@ -342,7 +342,6 @@ std::vector<uintptr_t> Elf::FindPltAddr(std::string_view name) const {
 
         uint64_t remaining = static_cast<uint64_t>(encoded_count);
         uint64_t info = 0;
-        int64_t addend = 0;
         while (ok && remaining != 0) {
             const int64_t encoded_group_size = pop_sleb128();
             const int64_t encoded_flags = pop_sleb128();
@@ -360,12 +359,16 @@ std::vector<uintptr_t> Elf::FindPltAddr(std::string_view name) const {
             const int64_t grouped_offset_delta =
                 (flags & kGroupedByOffsetDelta) ? pop_sleb128() : 0;
             if (flags & kGroupedByInfo) info = static_cast<uint64_t>(pop_sleb128());
-            if ((flags & kHasAddend) && (flags & kGroupedByAddend)) addend += pop_sleb128();
+            if ((flags & kHasAddend) && (flags & kGroupedByAddend)) {
+                static_cast<void>(pop_sleb128());
+            }
 
             for (uint64_t i = 0; ok && i < group_size; ++i) {
                 offset += (flags & kGroupedByOffsetDelta) ? grouped_offset_delta : pop_sleb128();
                 if (!(flags & kGroupedByInfo)) info = static_cast<uint64_t>(pop_sleb128());
-                if ((flags & kHasAddend) && !(flags & kGroupedByAddend)) addend += pop_sleb128();
+                if ((flags & kHasAddend) && !(flags & kGroupedByAddend)) {
+                    static_cast<void>(pop_sleb128());
+                }
                 if (!ok || offset < 0) break;
 
                 const auto r_sym = ELF_R_SYM(info);
@@ -376,7 +379,6 @@ std::vector<uintptr_t> Elf::FindPltAddr(std::string_view name) const {
                     if (addr > base_addr_) res.emplace_back(addr);
                 }
             }
-            if (!(flags & kHasAddend)) addend = 0;
             remaining -= group_size;
         }
     }

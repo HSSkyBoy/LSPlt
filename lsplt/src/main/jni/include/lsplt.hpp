@@ -125,5 +125,13 @@ struct MapInfo {
 /// \note This will be automatically called when the library is unloaded.
 /// \see #RegisterHook()
 [[maybe_unused, gnu::visibility("default")]] bool InvalidateBackup();
+
+/// \brief Reclaim internal hook state storage once no active hooks or backup regions remain.
+/// If any tracked mapping still holds active hooks or an unrestored backup region, this function
+/// returns false without modifying live state. Otherwise, cached strings are scrubbed and internal
+/// containers are cleared and shrunk to release heap allocations.
+/// \return true if idle storage was reclaimed, false if hooks or backups are still active.
+/// \note This function is thread-safe.
+[[maybe_unused, gnu::visibility("default")]] bool ResetState();
 }  // namespace v2
 }  // namespace lsplt
