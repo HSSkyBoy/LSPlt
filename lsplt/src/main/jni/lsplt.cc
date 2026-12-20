@@ -60,6 +60,44 @@ inline void WipeString(std::string &s) noexcept {
     s.clear();
 }
 
+// Temporarily grants PROT_WRITE (without PROT_EXEC) to the single page holding `addr`
+// and restores `orig_perms` on scope exit. Used when patching a foreign-modified mapping
+// whose page may have been re-protected to PROT_READ by another hook engine.
+class ScopedPageWrite {
+public:
+    ScopedPageWrite() = default;
+    ~ScopedPageWrite() noexcept {
+        if (active_) {
+            sys_mprotect(page_, page_size_, restore_prot_);
+        }
+    }
+
+    ScopedPageWrite(const ScopedPageWrite &) = delete;
+    ScopedPageWrite &operator=(const ScopedPageWrite &) = delete;
+    ScopedPageWrite(ScopedPageWrite &&) = delete;
+    ScopedPageWrite &operator=(ScopedPageWrite &&) = delete;
+
+    [[nodiscard]] bool Acquire(uintptr_t addr, uint8_t orig_perms) noexcept {
+        const int rw_prot = (orig_perms & ~PROT_EXEC) | PROT_READ | PROT_WRITE;
+        if (rw_prot == orig_perms) return true;
+        page_ = PageStart(addr);
+        page_size_ = PageSize();
+        restore_prot_ = orig_perms;
+        if (sys_mprotect(page_, page_size_, rw_prot) != 0) {
+            PLOGE("mprotect page %p", page_);
+            return false;
+        }
+        active_ = true;
+        return true;
+    }
+
+private:
+    void *page_ = nullptr;
+    size_t page_size_ = 0;
+    int restore_prot_ = 0;
+    bool active_ = false;
+};
+
 /*
  * =======================================================================================
  *                            High-Level Data Flow Diagram
@@ -381,6 +419,34 @@ public:
      *
      */
 
+    static bool FinalizeBackupIfEmpty(HookInfo &info) {
+        if (!info.hooks.empty() || info.self || info.backup == 0) {
+            return true;
+        }
+        const auto len = info.end - info.start;
+        if (info.foreign_modified) {
+            LOGV("dropping backup %p for foreign-modified region %p",
+                 reinterpret_cast<void *>(info.backup), reinterpret_cast<void *>(info.start));
+            if (sys_munmap(reinterpret_cast<void *>(info.backup), len) != 0) {
+                return false;
+            }
+            info.backup = 0;
+            return true;
+        }
+        LOGV("restore %p from %p", reinterpret_cast<void *>(info.start),
+             reinterpret_cast<void *>(info.backup));
+        // Note that we have to always use sys_mremap here, see
+        // https://cs.android.com/android/_/android/platform/bionic/+/4200e260d266fd0c176e71fbd720d0bab04b02db
+        if (auto *new_addr =
+                sys_mremap(reinterpret_cast<void *>(info.backup), len, len,
+                           MREMAP_FIXED | MREMAP_MAYMOVE, reinterpret_cast<void *>(info.start));
+            new_addr == MAP_FAILED || reinterpret_cast<uintptr_t>(new_addr) != info.start) {
+            return false;
+        }
+        info.backup = 0;
+        return true;
+    }
+
     bool PatchPLTEntry(uintptr_t addr, uintptr_t callback, uintptr_t *backup) {
         LOGV("hooking %p", reinterpret_cast<void *>(addr));
         auto iter = lower_bound(addr);
@@ -405,6 +471,31 @@ public:
         auto hook_iter = info.hooks.find(addr);
 
         if (hook_iter != info.hooks.end() && hook_iter->second.original == callback) {
+            // Read-only pre-check first: x86_64 lock cmpxchg and ARMv8.1+ LSE casal require
+            // write permission even on mismatch, so a failing CAS on a page re-protected to
+            // PROT_READ by a foreign hook engine would SIGSEGV.
+            const uintptr_t expected_replacement = hook_iter->second.replacement;
+            const uintptr_t observed = __atomic_load_n(the_addr, __ATOMIC_ACQUIRE);
+            if (observed == callback) {
+                // Slot already holds the original target; drop tracking without writing.
+                if (backup != nullptr) *backup = observed;
+                info.hooks.erase(hook_iter);
+                return FinalizeBackupIfEmpty(info);
+            }
+            if (observed != expected_replacement) {
+                // A third-party hook overwrote this slot after us; preserve it read-only and
+                // never mremap our pristine backup over this mapping.
+                LOGW("PLT/GOT slot %p modified externally (expected=%p, observed=%p); preserving "
+                     "foreign hook",
+                     reinterpret_cast<void *>(addr),
+                     reinterpret_cast<void *>(expected_replacement),
+                     reinterpret_cast<void *>(observed));
+                if (backup != nullptr) *backup = observed;
+                info.foreign_modified = true;
+                info.hooks.erase(hook_iter);
+                return FinalizeBackupIfEmpty(info);
+            }
+
             if (info.self && !(info.perms & PROT_WRITE)) {
                 const int new_prot = (info.perms & ~PROT_EXEC) | PROT_READ | PROT_WRITE;
                 if (sys_mprotect(reinterpret_cast<void *>(info.start), len, new_prot) != 0) {
@@ -413,56 +504,37 @@ public:
                 }
                 info.perms = static_cast<uint8_t>(new_prot);
             }
-            uintptr_t expected = hook_iter->second.replacement;
-            if (__atomic_compare_exchange_n(the_addr, &expected, callback, false, __ATOMIC_ACQ_REL,
-                                            __ATOMIC_ACQUIRE)) {
-                if (backup != nullptr) *backup = expected;
-                FlushCache(addr, sizeof(uintptr_t));
-            } else if (expected == callback) {
-                // Slot already holds the original target; drop tracking without clobbering.
-                if (backup != nullptr) *backup = expected;
-            } else {
-                // A third-party hook overwrote this slot after us; preserve it and never
-                // mremap our pristine backup over this mapping.
-                LOGW("PLT/GOT slot %p modified externally (expected=%p, observed=%p); preserving "
-                     "foreign hook",
-                     reinterpret_cast<void *>(addr),
-                     reinterpret_cast<void *>(hook_iter->second.replacement),
-                     reinterpret_cast<void *>(expected));
-                if (backup != nullptr) *backup = expected;
-                info.foreign_modified = true;
-            }
-            info.hooks.erase(hook_iter);
-            if (info.hooks.empty() && !info.self && info.backup != 0) {
-                if (info.foreign_modified) {
-                    LOGV("dropping backup %p for foreign-modified region %p",
-                         reinterpret_cast<void *>(info.backup),
-                         reinterpret_cast<void *>(info.start));
-                    if (sys_munmap(reinterpret_cast<void *>(info.backup), len) != 0) {
+            {
+                ScopedPageWrite page_write;
+                if (!info.self && info.foreign_modified && !(info.perms & PROT_WRITE)) {
+                    if (!page_write.Acquire(addr, info.perms)) {
                         return false;
                     }
-                    info.backup = 0;
+                }
+                uintptr_t expected = expected_replacement;
+                if (__atomic_compare_exchange_n(the_addr, &expected, callback, false,
+                                                __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+                    if (backup != nullptr) *backup = expected;
+                    FlushCache(addr, sizeof(uintptr_t));
+                } else if (expected == callback) {
+                    if (backup != nullptr) *backup = expected;
                 } else {
-                    LOGV("restore %p from %p", reinterpret_cast<void *>(info.start),
-                         reinterpret_cast<void *>(info.backup));
-                    // Note that we have to always use sys_mremap here, see
-                    // https://cs.android.com/android/_/android/platform/bionic/+/4200e260d266fd0c176e71fbd720d0bab04b02db
-                    if (auto *new_addr = sys_mremap(reinterpret_cast<void *>(info.backup), len, len,
-                                                    MREMAP_FIXED | MREMAP_MAYMOVE,
-                                                    reinterpret_cast<void *>(info.start));
-                        new_addr == MAP_FAILED ||
-                        reinterpret_cast<uintptr_t>(new_addr) != info.start) {
-                        return false;
-                    }
-                    info.backup = 0;
+                    LOGW("PLT/GOT slot %p modified externally (expected=%p, observed=%p); "
+                         "preserving foreign hook",
+                         reinterpret_cast<void *>(addr),
+                         reinterpret_cast<void *>(expected_replacement),
+                         reinterpret_cast<void *>(expected));
+                    if (backup != nullptr) *backup = expected;
+                    info.foreign_modified = true;
                 }
             }
-            return true;
+            info.hooks.erase(hook_iter);
+            return FinalizeBackupIfEmpty(info);
         }
 
         if (hook_iter == info.hooks.end() &&
             __atomic_load_n(the_addr, __ATOMIC_ACQUIRE) == callback) {
-            return true;
+            return FinalizeBackupIfEmpty(info);
         }
 
         if (!info.backup && !info.self && !info.foreign_modified) {
@@ -520,10 +592,19 @@ public:
                 info.perms = static_cast<uint8_t>(new_prot);
             }
         }
-        const uintptr_t prev = __atomic_exchange_n(the_addr, callback, __ATOMIC_ACQ_REL);
-        if (prev != callback) {
-            if (backup != nullptr) *backup = prev;
-            FlushCache(addr, sizeof(uintptr_t));
+        uintptr_t prev = 0;
+        {
+            ScopedPageWrite page_write;
+            if (!info.self && info.foreign_modified && !(info.perms & PROT_WRITE)) {
+                if (!page_write.Acquire(addr, info.perms)) {
+                    return false;
+                }
+            }
+            prev = __atomic_exchange_n(the_addr, callback, __ATOMIC_ACQ_REL);
+            if (prev != callback) {
+                if (backup != nullptr) *backup = prev;
+                FlushCache(addr, sizeof(uintptr_t));
+            }
         }
         if (hook_iter != info.hooks.end()) {
             if (prev != hook_iter->second.replacement && prev != callback) {
