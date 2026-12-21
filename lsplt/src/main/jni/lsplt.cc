@@ -233,6 +233,7 @@ struct HookInfo : public lsplt::MapInfo {
     std::unique_ptr<Elf> elf;
     bool self = false;
     bool foreign_modified = false;
+    bool backup_prot_none = false;
     [[nodiscard]] bool Match(const HookRequest &info) const {
         return info.dev == dev && info.inode == inode && offset >= info.offset_range.first &&
                offset < info.offset_range.second;
@@ -276,7 +277,7 @@ public:
             if (anon && map.is_private && (map.perms & PROT_READ) && (map.perms & PROT_WRITE) &&
                 cont_end != 0 && map.start == cont_end) {
                 const bool self = cont_inode == kSelfInode && cont_dev == kSelfDev;
-                HookInfo hi{{}, {}, 0, nullptr, self, false};
+                HookInfo hi{{}, {}, 0, nullptr, self, false, false};
                 hi.start = map.start;
                 hi.end = map.end;
                 hi.perms = map.perms;
@@ -306,7 +307,7 @@ public:
             } else {
                 cont_end = 0;
             }
-            info.emplace(start, HookInfo{{std::move(map)}, {}, 0, nullptr, self, false});
+            info.emplace(start, HookInfo{{std::move(map)}, {}, 0, nullptr, self, false, false});
         }
         return info;
     }
@@ -431,19 +432,31 @@ public:
                 return false;
             }
             info.backup = 0;
+            info.backup_prot_none = false;
             return true;
         }
         LOGV("restore %p from %p", reinterpret_cast<void *>(info.start),
              reinterpret_cast<void *>(info.backup));
+        if (info.backup_prot_none) {
+            if (sys_mprotect(reinterpret_cast<void *>(info.backup), len, info.perms) != 0) {
+                PLOGE("restore backup prot %p", reinterpret_cast<void *>(info.backup));
+                return false;
+            }
+            info.backup_prot_none = false;
+        }
         // Note that we have to always use sys_mremap here, see
         // https://cs.android.com/android/_/android/platform/bionic/+/4200e260d266fd0c176e71fbd720d0bab04b02db
         if (auto *new_addr =
                 sys_mremap(reinterpret_cast<void *>(info.backup), len, len,
                            MREMAP_FIXED | MREMAP_MAYMOVE, reinterpret_cast<void *>(info.start));
             new_addr == MAP_FAILED || reinterpret_cast<uintptr_t>(new_addr) != info.start) {
+            if (sys_mprotect(reinterpret_cast<void *>(info.backup), len, PROT_NONE) == 0) {
+                info.backup_prot_none = true;
+            }
             return false;
         }
         info.backup = 0;
+        info.backup_prot_none = false;
         return true;
     }
 
@@ -580,6 +593,10 @@ public:
                 return false;
             }
             info.backup = reinterpret_cast<uintptr_t>(backup_addr);
+            // Hide the duplicate file-backed VMA as PROT_NONE (---p) until unhook restores it.
+            if (sys_mprotect(backup_addr, len, PROT_NONE) == 0) {
+                info.backup_prot_none = true;
+            }
         }
         if (info.self) {
             // self hooking, no need backup since we are always dirty
@@ -714,6 +731,7 @@ public:
                     res = false;
                 } else {
                     info.backup = 0;
+                    info.backup_prot_none = false;
                 }
                 info.hooks.clear();
                 continue;
@@ -726,10 +744,21 @@ public:
                     __atomic_load_n(reinterpret_cast<uintptr_t *>(addr), __ATOMIC_ACQUIRE);
                 active_slots.emplace_back(addr, current);
             }
+            if (info.backup_prot_none) {
+                if (sys_mprotect(reinterpret_cast<void *>(info.backup), len, info.perms) != 0) {
+                    PLOGE("restore backup prot %p", reinterpret_cast<void *>(info.backup));
+                    res = false;
+                    continue;
+                }
+                info.backup_prot_none = false;
+            }
             if (auto *new_addr =
                     sys_mremap(reinterpret_cast<void *>(info.backup), len, len,
                                MREMAP_FIXED | MREMAP_MAYMOVE, reinterpret_cast<void *>(info.start));
                 new_addr == MAP_FAILED || reinterpret_cast<uintptr_t>(new_addr) != info.start) {
+                if (sys_mprotect(reinterpret_cast<void *>(info.backup), len, PROT_NONE) == 0) {
+                    info.backup_prot_none = true;
+                }
                 res = false;
                 info.hooks.clear();
                 continue;
@@ -751,6 +780,7 @@ public:
             }
             info.hooks.clear();
             info.backup = 0;
+            info.backup_prot_none = false;
         }
         return res;
     }
@@ -777,20 +807,20 @@ namespace lsplt::inline v2 {
             uintptr_t start = 0;
             uintptr_t end = 0;
             uintptr_t off = 0;
-            ino_t inode = 0;
+            uint64_t inode_raw = 0;
             unsigned int dev_major = 0;
             unsigned int dev_minor = 0;
             std::array<char, kPermLength> perm{'\0'};
             int path_off;
-            if (sscanf(line, "%" PRIxPTR "-%" PRIxPTR " %4s %" PRIxPTR " %x:%x %lu %n%*s", &start,
-                       &end, perm.data(), &off, &dev_major, &dev_minor, &inode,
+            if (sscanf(line, "%" SCNxPTR "-%" SCNxPTR " %4s %" SCNxPTR " %x:%x %" SCNu64 " %n%*s",
+                       &start, &end, perm.data(), &off, &dev_major, &dev_minor, &inode_raw,
                        &path_off) != kMapEntry) {
                 continue;
             }
             while (path_off < read && isspace(line[path_off])) path_off++;
             auto &ref = info.emplace_back(start, end, 0, perm[3] == 'p', off,
-                                          static_cast<dev_t>(makedev(dev_major, dev_minor)), inode,
-                                          line + path_off);
+                                          static_cast<dev_t>(makedev(dev_major, dev_minor)),
+                                          static_cast<ino_t>(inode_raw), line + path_off);
             if (perm[0] == 'r') ref.perms |= PROT_READ;
             if (perm[1] == 'w') ref.perms |= PROT_WRITE;
             if (perm[2] == 'x') ref.perms |= PROT_EXEC;
@@ -855,7 +885,10 @@ namespace lsplt::inline v2 {
     return CommitHook(maps);
 }
 
-[[gnu::destructor]] [[maybe_unused]] bool InvalidateBackup() {
+#ifndef LSPLT_NO_DESTRUCTOR
+[[gnu::destructor]]
+#endif
+[[maybe_unused]] bool InvalidateBackup() {
     const std::unique_lock lock(g_hook_state_mutex);
     return g_global_hook_state.CleanupAllHooks();
 }

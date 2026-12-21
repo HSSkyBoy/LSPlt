@@ -138,8 +138,12 @@ Elf::Elf(uintptr_t base_addr) : base_addr_(base_addr) {
         case DT_PLTRELSZ:
             rel_plt_size_ = dynamic->d_un.d_val;
             break;
-        case DT_REL:
+        case DT_REL: {
+            if (!SetByOffset(rel_dyn_, base_addr_, bias_addr_, dynamic->d_un.d_ptr)) return;
+            break;
+        }
         case DT_RELA: {
+            is_use_rela_ = true;
             if (!SetByOffset(rel_dyn_, base_addr_, bias_addr_, dynamic->d_un.d_ptr)) return;
             break;
         }
