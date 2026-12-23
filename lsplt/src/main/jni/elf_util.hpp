@@ -7,6 +7,7 @@
 class Elf {
     ElfW(Addr) base_addr_ = 0;
     ElfW(Addr) bias_addr_ = 0;
+    ElfW(Addr) load_end_ = 0;  // one past the last PT_LOAD byte, bias included
 
     ElfW(Ehdr) *header_ = nullptr;
     ElfW(Phdr) *program_header_ = nullptr;
@@ -46,6 +47,10 @@ class Elf {
     uint32_t LinearLookup(std::string_view name) const;
 public:
     std::vector<uintptr_t> FindPltAddr(std::string_view name) const;
+    // Every GOT slot named by a JUMP_SLOT/GLOB_DAT/ABS relocation.
+    std::vector<uintptr_t> FindAllGotSlots() const;
+    uintptr_t base() const { return base_addr_; }
+    uintptr_t load_end() const { return load_end_; }
     Elf(uintptr_t base_addr);
     bool Valid() const { return valid_; };
 };
