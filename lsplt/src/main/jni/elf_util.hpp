@@ -4,10 +4,18 @@
 #include <string_view>
 #include <vector>
 
+struct GotSlot {
+    uintptr_t addr = 0;
+    bool is_plt = false;
+};
+
 class Elf {
     ElfW(Addr) base_addr_ = 0;
     ElfW(Addr) bias_addr_ = 0;
     ElfW(Addr) load_end_ = 0;  // one past the last PT_LOAD byte, bias included
+    ElfW(Addr) relro_start_ = 0;
+    ElfW(Addr) relro_end_ = 0;
+    bool bind_now_ = false;
 
     ElfW(Ehdr) *header_ = nullptr;
     ElfW(Phdr) *program_header_ = nullptr;
@@ -47,10 +55,11 @@ class Elf {
     uint32_t LinearLookup(std::string_view name) const;
 public:
     std::vector<uintptr_t> FindPltAddr(std::string_view name) const;
-    // Every GOT slot named by a JUMP_SLOT/GLOB_DAT/ABS relocation.
-    std::vector<uintptr_t> FindAllGotSlots() const;
+    // Every GOT slot named by a JUMP_SLOT/GLOB_DAT relocation, or an ABS relocation inside RELRO.
+    std::vector<GotSlot> FindAllGotSlots() const;
     uintptr_t base() const { return base_addr_; }
     uintptr_t load_end() const { return load_end_; }
+    bool bind_now() const { return bind_now_; }
     Elf(uintptr_t base_addr);
     bool Valid() const { return valid_; };
 };

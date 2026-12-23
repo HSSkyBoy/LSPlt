@@ -64,7 +64,7 @@ inline void WipeString(std::string &s) noexcept {
 // Cached MapInfo perms go stale the moment another hook engine re-protects the page, and
 // a CAS/exchange on a PROT_READ page faults even when it would not have written.
 inline int CurrentPagePerms(uintptr_t addr) noexcept {
-    auto *maps = fopen("/proc/self/maps", "r");
+    auto *maps = fopen("/proc/self/maps", "re");
     if (!maps) return -1;
     char *line = nullptr;
     size_t cap = 0;
@@ -113,8 +113,8 @@ public:
             LOGW("cannot read live perms for page %p", PageStart(addr));
             return false;
         }
-        if (current & PROT_EXEC) {
-            LOGW("refusing to patch executable page %p", PageStart(addr));
+        if (!(current & PROT_READ) || (current & PROT_EXEC)) {
+            LOGW("refusing to patch page %p with live perms=%d", PageStart(addr), current);
             return false;
         }
         const int rw_prot = (current & ~PROT_EXEC) | PROT_READ | PROT_WRITE;
@@ -276,6 +276,7 @@ struct HookInfo : public lsplt::MapInfo {
     bool self = false;
     bool foreign_modified = false;
     bool backup_prot_none = false;
+    bool is_anon_cont = false;
     [[nodiscard]] bool Match(const HookRequest &info) const {
         return info.dev == dev && info.inode == inode && offset >= info.offset_range.first &&
                offset < info.offset_range.second;
@@ -319,7 +320,7 @@ public:
             if (anon && map.is_private && (map.perms & PROT_READ) && (map.perms & PROT_WRITE) &&
                 cont_end != 0 && map.start == cont_end) {
                 const bool self = cont_inode == kSelfInode && cont_dev == kSelfDev;
-                HookInfo hi{{}, {}, 0, nullptr, self, false, false};
+                HookInfo hi{{}, {}, 0, nullptr, self, false, false, true};
                 hi.start = map.start;
                 hi.end = map.end;
                 hi.perms = map.perms;
@@ -349,7 +350,7 @@ public:
             } else {
                 cont_end = 0;
             }
-            info.emplace(start, HookInfo{{std::move(map)}, {}, 0, nullptr, self, false, false});
+            info.emplace(start, HookInfo{{std::move(map)}, {}, 0, nullptr, self, false, false, false});
         }
         return info;
     }
@@ -376,34 +377,72 @@ public:
         }
     }
 
-    void Merge(HookInfos &old) {
+    static bool IsAnonMap(const lsplt::MapInfo &m) {
+        return m.path.empty() || m.path[0] == '[';
+    }
+
+    static bool LibraryStillMapped(const std::vector<lsplt::MapInfo> &maps, const HookInfo &stale) {
+        for (const auto &m : maps) {
+            if (!IsAnonMap(m) && m.is_private && m.dev == stale.dev && m.inode == stale.inode &&
+                m.start != stale.backup) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    static bool ReplacedByDifferentFile(const std::vector<lsplt::MapInfo> &maps,
+                                        const HookInfo &stale) {
+        for (const auto &m : maps) {
+            if (!IsAnonMap(m) && m.start != stale.backup && m.start < stale.end &&
+                m.end > stale.start && (m.dev != stale.dev || m.inode != stale.inode)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    void Merge(HookInfos &old, const std::vector<lsplt::MapInfo> &all_maps) {
         // merge with old map info
         if (old.empty()) return;
         for (auto &info : old) {
-            if (info.second.backup) {
-                erase(info.second.backup);
+            const auto &stale = info.second;
+            if (stale.backup) {
+                erase(stale.backup);
             }
+            auto drop_stale = [&](const char *new_path) {
+                LOGW("mapping at %p changed identity (%s -> %s); dropping stale hook state",
+                     reinterpret_cast<void *>(info.first), stale.path.c_str(), new_path);
+                if (stale.backup) {
+                    sys_munmap(reinterpret_cast<void *>(stale.backup), stale.end - stale.start);
+                }
+            };
             if (auto iter = find(info.first); iter != end()) {
                 const auto &fresh = iter->second;
-                const auto &stale = info.second;
-                if (fresh.dev == stale.dev && fresh.inode == stale.inode &&
-                    fresh.offset == stale.offset &&
-                    fresh.end - fresh.start == stale.end - stale.start) {
-                    iter->second = std::move(info.second);
-                } else if (stale.backup || !stale.hooks.empty()) {
-                    // Same start address, different file: the old library was unloaded and
-                    // something else mapped over it. Carrying the old hooks/backup across
-                    // would patch the new library; drop the state and free the backup VMA.
-                    LOGW("mapping at %p changed identity (%s -> %s); dropping stale hook state",
-                         reinterpret_cast<void *>(info.first), stale.path.c_str(),
-                         fresh.path.c_str());
-                    if (stale.backup) {
-                        sys_munmap(reinterpret_cast<void *>(stale.backup),
-                                   stale.end - stale.start);
+                const bool same_file = fresh.dev == stale.dev && fresh.inode == stale.inode &&
+                                       fresh.offset == stale.offset;
+                const bool same_len = (fresh.end - fresh.start) == (stale.end - stale.start);
+                if (!fresh.is_anon_cont) {
+                    if (same_file && (same_len || stale.backup == 0)) {
+                        iter->second = std::move(info.second);
+                    } else if (stale.backup || !stale.hooks.empty()) {
+                        drop_stale(fresh.path.c_str());
+                    }
+                } else {
+                    if (((stale.backup != 0 || stale.foreign_modified) &&
+                         LibraryStillMapped(all_maps, stale)) ||
+                        (same_file && same_len)) {
+                        iter->second = std::move(info.second);
+                    } else if (stale.backup || !stale.hooks.empty()) {
+                        drop_stale(fresh.path.c_str());
                     }
                 }
-            } else if (info.second.backup || !info.second.hooks.empty()) {
-                emplace(info.first, std::move(info.second));
+            } else if (stale.backup || !stale.hooks.empty()) {
+                if (ReplacedByDifferentFile(all_maps, stale)) {
+                    drop_stale("<replaced>");
+                } else {
+                    emplace(info.first, std::move(info.second));
+                }
             }
         }
     }
@@ -481,19 +520,26 @@ public:
 
     // True if some GOT slot in this region that we do not track no longer holds the value
     // in the pristine backup: another engine hooked it inside our copy, and mremap'ing the
-    // backup over the region would silently remove that hook. Slots whose backup value
-    // points into this library itself are skipped: that is an unresolved lazy-binding
-    // stub, and the linker filling it in is not a foreign hook. Requires the backup to be
-    // readable. Without a valid Elf we cannot enumerate slots and report false.
+    // backup over the region would silently remove that hook. Unresolved lazy-binding stubs
+    // (PLT JUMP_SLOTs on non-BIND_NOW libraries whose backup value points into this library)
+    // are skipped because the linker filling them in is not a foreign hook. Requires the
+    // backup to be readable. Without a valid Elf we cannot enumerate slots and report false.
     static bool HasForeignGotSlots(HookInfo &info) {
         if (!info.elf || !info.elf->Valid() || info.backup == 0) return false;
-        for (const uintptr_t addr : info.elf->FindAllGotSlots()) {
-            if (addr < info.start || addr + sizeof(uintptr_t) > info.end) continue;
+        for (const auto &slot : info.elf->FindAllGotSlots()) {
+            const uintptr_t addr = slot.addr;
+            if (addr < info.start || info.end <= addr || info.end - addr < sizeof(uintptr_t)) {
+                continue;
+            }
+            if ((addr & (alignof(uintptr_t) - 1)) != 0) continue;
             if (info.hooks.find(addr) != info.hooks.end()) continue;
             const uintptr_t pristine =
                 *reinterpret_cast<uintptr_t *>(info.backup + (addr - info.start));
             if (pristine == 0) continue;
-            if (pristine >= info.elf->base() && pristine < info.elf->load_end()) continue;
+            if (slot.is_plt && !info.elf->bind_now() && pristine >= info.elf->base() &&
+                pristine < info.elf->load_end()) {
+                continue;
+            }
             const uintptr_t current =
                 __atomic_load_n(reinterpret_cast<uintptr_t *>(addr), __ATOMIC_ACQUIRE);
             if (current != pristine) {
@@ -512,7 +558,22 @@ public:
             return true;
         }
         const auto len = info.end - info.start;
-        // Make the backup readable for the foreign-slot scan; restored below either way.
+        if (info.foreign_modified) {
+            LOGV("dropping backup %p for foreign-modified region %p",
+                 reinterpret_cast<void *>(info.backup), reinterpret_cast<void *>(info.start));
+            if (sys_munmap(reinterpret_cast<void *>(info.backup), len) != 0) {
+                return false;
+            }
+            info.backup = 0;
+            info.backup_prot_none = false;
+            return true;
+        }
+        auto rehide_backup = [&]() noexcept {
+            if (sys_mprotect(reinterpret_cast<void *>(info.backup), len, PROT_NONE) == 0) {
+                info.backup_prot_none = true;
+            }
+        };
+        // Make the backup readable for the foreign-slot scan; restored or re-hidden below.
         if (info.backup_prot_none) {
             if (sys_mprotect(reinterpret_cast<void *>(info.backup), len, PROT_READ) != 0) {
                 PLOGE("read backup %p", reinterpret_cast<void *>(info.backup));
@@ -520,20 +581,24 @@ public:
             }
             info.backup_prot_none = false;
         }
-        if (info.foreign_modified || HasForeignGotSlots(info)) {
+        if (HasForeignGotSlots(info)) {
             info.foreign_modified = true;
             LOGV("dropping backup %p for foreign-modified region %p",
                  reinterpret_cast<void *>(info.backup), reinterpret_cast<void *>(info.start));
             if (sys_munmap(reinterpret_cast<void *>(info.backup), len) != 0) {
+                rehide_backup();
                 return false;
             }
             info.backup = 0;
+            info.backup_prot_none = false;
             return true;
         }
         LOGV("restore %p from %p", reinterpret_cast<void *>(info.start),
              reinterpret_cast<void *>(info.backup));
-        if (sys_mprotect(reinterpret_cast<void *>(info.backup), len, info.perms) != 0) {
+        if (info.perms != PROT_READ &&
+            sys_mprotect(reinterpret_cast<void *>(info.backup), len, info.perms) != 0) {
             PLOGE("restore backup prot %p", reinterpret_cast<void *>(info.backup));
+            rehide_backup();
             return false;
         }
         // Note that we have to always use sys_mremap here, see
@@ -542,17 +607,17 @@ public:
                 sys_mremap(reinterpret_cast<void *>(info.backup), len, len,
                            MREMAP_FIXED | MREMAP_MAYMOVE, reinterpret_cast<void *>(info.start));
             new_addr == MAP_FAILED || reinterpret_cast<uintptr_t>(new_addr) != info.start) {
-            if (sys_mprotect(reinterpret_cast<void *>(info.backup), len, PROT_NONE) == 0) {
-                info.backup_prot_none = true;
-            }
+            rehide_backup();
             return false;
         }
         info.backup = 0;
+        info.backup_prot_none = false;
         return true;
     }
 
     bool PatchPLTEntry(uintptr_t addr, uintptr_t callback, uintptr_t *backup,
-                       std::string_view symbol = {}, std::shared_ptr<Elf> elf = nullptr) {
+                       std::string_view symbol = {}, std::shared_ptr<Elf> elf = nullptr,
+                       bool is_unhook = false) {
         LOGV("hooking %p", reinterpret_cast<void *>(addr));
         auto iter = lower_bound(addr);
         if (iter == end()) return false;
@@ -638,21 +703,63 @@ public:
             return FinalizeBackupIfEmpty(info);
         }
 
+        if (hook_iter != info.hooks.end() && hook_iter->second.replacement == callback) {
+            const uintptr_t observed = __atomic_load_n(the_addr, __ATOMIC_ACQUIRE);
+            if (observed == callback) {
+                if (backup != nullptr) *backup = hook_iter->second.original;
+                if (!symbol.empty()) hook_iter->second.symbol = std::string{symbol};
+                return true;
+            }
+            LOGW("PLT/GOT slot %p modified externally (expected=%p, observed=%p); preserving "
+                 "foreign hook",
+                 reinterpret_cast<void *>(addr), reinterpret_cast<void *>(callback),
+                 reinterpret_cast<void *>(observed));
+            info.foreign_modified = true;
+            if (backup != nullptr) *backup = observed;
+            return false;
+        }
+
         if (hook_iter == info.hooks.end() &&
             __atomic_load_n(the_addr, __ATOMIC_ACQUIRE) == callback) {
-            // The slot already holds our callback but we do not track it: a previous
-            // InvalidateBackup partially failed, or another LSPlt instance installed it.
-            // Finalizing here would mremap the pristine backup over the live callback and
-            // still report success. Adopt the slot instead, recovering the original from
-            // the backup image; without a backup the original is unknowable, so fail
-            // honestly rather than claim a hook we cannot unhook.
+            // The slot already holds `callback` but we do not track it.
+            // On unhook, succeed without adopting if the slot already matches the backup (or no
+            // backup exists); never silently mremap over a live callback.
+            if (is_unhook) {
+                if (info.backup == 0) {
+                    return true;
+                }
+                bool rehide = false;
+                if (info.backup_prot_none) {
+                    if (sys_mprotect(reinterpret_cast<void *>(info.backup), len, PROT_READ) != 0) {
+                        PLOGE("read backup %p", reinterpret_cast<void *>(info.backup));
+                        return false;
+                    }
+                    info.backup_prot_none = false;
+                    rehide = true;
+                }
+                const uintptr_t pristine =
+                    *reinterpret_cast<uintptr_t *>(info.backup + (addr - info.start));
+                if (rehide &&
+                    sys_mprotect(reinterpret_cast<void *>(info.backup), len, PROT_NONE) == 0) {
+                    info.backup_prot_none = true;
+                }
+                if (pristine == callback) {
+                    return FinalizeBackupIfEmpty(info);
+                }
+                LOGW("PLT/GOT slot %p matches unhook target %p but backup holds %p; refusing to "
+                     "finalize over live callback",
+                     reinterpret_cast<void *>(addr), reinterpret_cast<void *>(callback),
+                     reinterpret_cast<void *>(pristine));
+                return false;
+            }
+            // On hook, a previous InvalidateBackup partially failed or another LSPlt instance
+            // installed it. Adopt the slot instead of finalizing over the live callback.
             if (info.backup == 0) {
                 LOGW("PLT/GOT slot %p already holds callback %p but is untracked and has no "
                      "backup to recover the original from",
                      reinterpret_cast<void *>(addr), reinterpret_cast<void *>(callback));
                 return false;
             }
-            const auto len = info.end - info.start;
             bool rehide = false;
             if (info.backup_prot_none) {
                 if (sys_mprotect(reinterpret_cast<void *>(info.backup), len, PROT_READ) != 0) {
@@ -678,6 +785,7 @@ public:
             return true;
         }
 
+        bool freshly_copied = false;
         if (!info.backup && !info.self && !info.foreign_modified) {
             // Reserve a slot for the pristine image; PROT_NONE until mremap fills it in.
             auto *backup_addr = sys_mmap(nullptr, len, PROT_NONE, MAP_PRIVATE | MAP_ANON, -1, 0);
@@ -721,6 +829,7 @@ public:
                 return false;
             }
             info.backup = reinterpret_cast<uintptr_t>(backup_addr);
+            freshly_copied = true;
             // Hide the duplicate file-backed VMA as PROT_NONE (---p) until unhook restores it.
             if (sys_mprotect(backup_addr, len, PROT_NONE) == 0) {
                 info.backup_prot_none = true;
@@ -740,7 +849,7 @@ public:
         uintptr_t prev = 0;
         {
             ScopedPageWrite page_write;
-            if (!info.self && !page_write.Acquire(addr)) {
+            if (!info.self && !freshly_copied && !page_write.Acquire(addr)) {
                 return false;
             }
             // CAS, not exchange: exchanging first and noticing afterwards destroys a
@@ -839,7 +948,7 @@ public:
         return all_restored;
     }
 
-    bool ProcessRequest(std::vector<HookRequest> &register_info) {
+    bool ProcessRequest(std::vector<HookRequest> &register_info, bool is_unhook = false) {
         bool res = true;
         for (auto info_iter = rbegin(); info_iter != rend(); ++info_iter) {
             auto &info = info_iter->second;
@@ -862,7 +971,7 @@ public:
                         for (auto addr : possible_addr) {
                             res = PatchPLTEntry(addr, reinterpret_cast<uintptr_t>(reg.callback),
                                                 reinterpret_cast<uintptr_t *>(reg.backup),
-                                                reg.symbol, info.elf) &&
+                                                reg.symbol, info.elf, is_unhook) &&
                                   res;
                         }
                     }
@@ -885,11 +994,37 @@ public:
                 continue;
             }
             const auto len = info.end - info.start;
+            auto rehide_backup = [&]() noexcept {
+                if (sys_mprotect(reinterpret_cast<void *>(info.backup), len, PROT_NONE) == 0) {
+                    info.backup_prot_none = true;
+                }
+            };
             if (info.foreign_modified) {
                 // The copy holds foreign hooks too, so the pristine backup cannot be
                 // mremap'ed back. Drop only the backup and keep tracking our slots,
                 // which are still live in the copy and still restorable individually.
                 if (sys_munmap(reinterpret_cast<void *>(info.backup), len) != 0) {
+                    res = false;
+                } else {
+                    info.backup = 0;
+                    info.backup_prot_none = false;
+                }
+                continue;
+            }
+            if (info.backup_prot_none) {
+                if (sys_mprotect(reinterpret_cast<void *>(info.backup), len, PROT_READ) != 0) {
+                    PLOGE("read backup %p", reinterpret_cast<void *>(info.backup));
+                    res = false;
+                    continue;
+                }
+                info.backup_prot_none = false;
+            }
+            if (HasForeignGotSlots(info)) {
+                // An untracked GOT slot was hooked inside our copy; mremap'ing the
+                // pristine backup back would silently remove that foreign hook.
+                info.foreign_modified = true;
+                if (sys_munmap(reinterpret_cast<void *>(info.backup), len) != 0) {
+                    rehide_backup();
                     res = false;
                 } else {
                     info.backup = 0;
@@ -905,21 +1040,18 @@ public:
                     __atomic_load_n(reinterpret_cast<uintptr_t *>(addr), __ATOMIC_ACQUIRE);
                 active_slots.emplace_back(addr, current);
             }
-            if (info.backup_prot_none) {
-                if (sys_mprotect(reinterpret_cast<void *>(info.backup), len, info.perms) != 0) {
-                    PLOGE("restore backup prot %p", reinterpret_cast<void *>(info.backup));
-                    res = false;
-                    continue;
-                }
-                info.backup_prot_none = false;
+            if (info.perms != PROT_READ &&
+                sys_mprotect(reinterpret_cast<void *>(info.backup), len, info.perms) != 0) {
+                PLOGE("restore backup prot %p", reinterpret_cast<void *>(info.backup));
+                rehide_backup();
+                res = false;
+                continue;
             }
             if (auto *new_addr =
                     sys_mremap(reinterpret_cast<void *>(info.backup), len, len,
                                MREMAP_FIXED | MREMAP_MAYMOVE, reinterpret_cast<void *>(info.start));
                 new_addr == MAP_FAILED || reinterpret_cast<uintptr_t>(new_addr) != info.start) {
-                if (sys_mprotect(reinterpret_cast<void *>(info.backup), len, PROT_NONE) == 0) {
-                    info.backup_prot_none = true;
-                }
+                rehide_backup();
                 // Keep hooks tracked: the callbacks are still live in the copy.
                 res = false;
                 continue;
@@ -1031,14 +1163,14 @@ namespace lsplt::inline v2 {
 
     new_hook_state.Filter(g_pending_hooks);
 
-    new_hook_state.Merge(g_global_hook_state);
+    new_hook_state.Merge(g_global_hook_state, maps);
     // update to new map info
     g_global_hook_state = std::move(new_hook_state);
 
     if (unhook && g_global_hook_state.RestoreFunction(g_pending_hooks)) {
         return true;
     }
-    return g_global_hook_state.ProcessRequest(g_pending_hooks);
+    return g_global_hook_state.ProcessRequest(g_pending_hooks, unhook);
 }
 
 [[maybe_unused]] bool CommitHook() {
